@@ -129,9 +129,10 @@ fi
 line4+=("🧠 $(format_tokens "$input_tokens") in / $(format_tokens "$output_tokens") out")
 
 output=()
-output+=("$(join_parts "${line1[@]}")")
+# macOS Bash 3.2 treats empty arrays as unset under nounset.
+[[ -n "${line1[0]-}" ]] && output+=("$(join_parts "${line1[@]}")")
 [[ -n "$branch_line" ]] && output+=("$branch_line")
-output+=("$(join_parts "${line3[@]}")")
+[[ -n "${line3[0]-}" ]] && output+=("$(join_parts "${line3[@]}")")
 output+=("$(join_parts "${line4[@]}")")
 
 printf '%s\n' "${output[@]}"

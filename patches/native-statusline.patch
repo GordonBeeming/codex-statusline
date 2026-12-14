@@ -1,7 +1,7 @@
 diff --git a/codex-rs/config/src/loader/mod.rs b/codex-rs/config/src/loader/mod.rs
 --- a/codex-rs/config/src/loader/mod.rs
 +++ b/codex-rs/config/src/loader/mod.rs
-@@ -1403,6 +1403,11 @@
+@@ -1481,6 +1481,11 @@
              }
          }
      }
@@ -16,7 +16,7 @@ diff --git a/codex-rs/config/src/loader/mod.rs b/codex-rs/config/src/loader/mod.
 diff --git a/codex-rs/config/src/types.rs b/codex-rs/config/src/types.rs
 --- a/codex-rs/config/src/types.rs
 +++ b/codex-rs/config/src/types.rs
-@@ -880,6 +880,38 @@
+@@ -914,6 +914,38 @@
      }
  }
  
@@ -52,10 +52,10 @@ diff --git a/codex-rs/config/src/types.rs b/codex-rs/config/src/types.rs
 +    pub max_lines: usize,
 +}
 +
- /// Collection of settings that are specific to the TUI.
- #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
- #[schemars(deny_unknown_fields)]
-@@ -996,6 +1028,13 @@
+ /// The configured MCP server and advertised tool name identify a status line provider.
+ #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+ #[serde(deny_unknown_fields)]
+@@ -1076,6 +1108,13 @@
      /// When unset, the TUI defaults to: `model-with-reasoning`, `current-dir`, and `thread-name`.
      #[serde(default)]
      pub status_line: Option<Vec<String>>,
@@ -67,12 +67,12 @@ diff --git a/codex-rs/config/src/types.rs b/codex-rs/config/src/types.rs
 +    #[serde(default)]
 +    pub status_line_command: Option<TuiStatusLineCommand>,
  
-     /// Color status line items with colors derived from the active syntax theme.
-     /// Defaults to `true`.
+     /// Local status line selection. Set to "default" for built-in items or specify an MCP server and tool.
+     pub status_line_provider: Option<Box<StatusLineSelection>>,
 diff --git a/codex-rs/core/config.schema.json b/codex-rs/core/config.schema.json
 --- a/codex-rs/core/config.schema.json
 +++ b/codex-rs/core/config.schema.json
-@@ -5673,6 +5673,15 @@
+@@ -6104,6 +6104,15 @@
              "type": "string"
            },
            "type": "array"
@@ -86,9 +86,9 @@ diff --git a/codex-rs/core/config.schema.json b/codex-rs/core/config.schema.json
 +          "default": null,
 +          "description": "Optional command-backed status-line renderer.\n\nCodex writes a versioned JSON session snapshot to stdin and renders the command's stdout. This setting is ignored in project-local config."
          },
-         "status_line_use_colors": {
-           "default": true,
-@@ -6992,6 +7001,44 @@
+         "status_line_provider": {
+           "allOf": [
+@@ -7506,6 +7515,44 @@
        },
        "type": "object"
      },
@@ -133,42 +133,10 @@ diff --git a/codex-rs/core/config.schema.json b/codex-rs/core/config.schema.json
      "TuiVimNormalKeymap": {
        "additionalProperties": false,
        "description": "Vim normal-mode keybindings for modal editing inside text areas.\n\nActions that use uppercase letters (like `A` for append-line-end) should be specified as `shift-a` in config; the runtime matcher handles cross-terminal shift-reporting differences automatically.",
-diff --git a/codex-rs/core/src/config/mod.rs b/codex-rs/core/src/config/mod.rs
---- a/codex-rs/core/src/config/mod.rs
-+++ b/codex-rs/core/src/config/mod.rs
-@@ -60,6 +60,7 @@
- use codex_config::types::TuiKeymap;
- use codex_config::types::TuiNotificationSettings;
- use codex_config::types::TuiPetAnchor;
-+use codex_config::types::TuiStatusLineCommand;
- use codex_config::types::UriBasedFileOpener;
- use codex_config::types::WindowsSandboxModeToml;
- use codex_core_plugins::PluginLoadOutcome;
-@@ -877,6 +878,9 @@
-     ///
-     /// When unset, the TUI defaults to: `model-with-reasoning` and `current-dir`.
-     pub tui_status_line: Option<Vec<String>>,
-+
-+    /// Optional user-level command-backed status-line renderer.
-+    pub tui_status_line_command: Option<TuiStatusLineCommand>,
- 
-     /// Whether to color status line items with colors from the active syntax theme.
-     pub tui_status_line_use_colors: bool,
-@@ -4838,6 +4842,10 @@
-                 .map(|t| t.alternate_screen)
-                 .unwrap_or_default(),
-             tui_status_line: cfg.tui.as_ref().and_then(|t| t.status_line.clone()),
-+            tui_status_line_command: cfg
-+                .tui
-+                .as_ref()
-+                .and_then(|t| t.status_line_command.clone()),
-             tui_status_line_use_colors: cfg
-                 .tui
-                 .as_ref()
 diff --git a/codex-rs/tui/src/app/background_requests.rs b/codex-rs/tui/src/app/background_requests.rs
 --- a/codex-rs/tui/src/app/background_requests.rs
 +++ b/codex-rs/tui/src/app/background_requests.rs
-@@ -229,6 +229,23 @@
+@@ -241,6 +241,26 @@
                      .map_err(|err| err.to_string())
              });
              app_event_tx.send(AppEvent::StatusLineWorkspaceHeadlineUpdated { request_id, result });
@@ -177,12 +145,15 @@ diff --git a/codex-rs/tui/src/app/background_requests.rs b/codex-rs/tui/src/app/
 +
 +    pub(super) fn refresh_status_line_command(
 +        &mut self,
-+        request_id: u64,
++        request_id: Uuid,
 +        config: codex_config::types::TuiStatusLineCommand,
 +        payload: String,
 +        cwd: std::path::PathBuf,
 +    ) {
-+        let app_event_tx = self.app_event_tx.clone();
++        if !self.chat_widget.is_pending_status_line_command(request_id) {
++            return;
++        }
++        let app_event_tx = self.chat_widget.event_sender().clone();
 +        tokio::spawn(async move {
 +            let result = crate::chatwidget::status_line_command::run_status_line_command(
 +                &config, &payload, &cwd,
@@ -195,7 +166,7 @@ diff --git a/codex-rs/tui/src/app/background_requests.rs b/codex-rs/tui/src/app/
 diff --git a/codex-rs/tui/src/app/event_dispatch.rs b/codex-rs/tui/src/app/event_dispatch.rs
 --- a/codex-rs/tui/src/app/event_dispatch.rs
 +++ b/codex-rs/tui/src/app/event_dispatch.rs
-@@ -2080,6 +2080,14 @@
+@@ -2201,6 +2201,14 @@
              AppEvent::RefreshStatusLineWorkspaceHeadline { request_id } => {
                  self.refresh_status_line_workspace_headline(app_server, request_id);
              }
@@ -210,7 +181,7 @@ diff --git a/codex-rs/tui/src/app/event_dispatch.rs b/codex-rs/tui/src/app/event
              AppEvent::OpenThreadGoalMenu { thread_id } => {
                  self.open_thread_goal_menu(app_server, thread_id).await;
              }
-@@ -3784,6 +3792,14 @@
+@@ -4180,6 +4188,14 @@
                  if self
                      .chat_widget
                      .set_status_line_workspace_headline(request_id, result)
@@ -225,6 +196,110 @@ diff --git a/codex-rs/tui/src/app/event_dispatch.rs b/codex-rs/tui/src/app/event
                  {
                      tui.frame_requester().schedule_frame();
                  }
+diff --git a/codex-rs/tui/src/app/side_pane.rs b/codex-rs/tui/src/app/side_pane.rs
+--- a/codex-rs/tui/src/app/side_pane.rs
++++ b/codex-rs/tui/src/app/side_pane.rs
+@@ -558,12 +558,13 @@
+             area.height.saturating_sub(hint_rows).min(3)
+         };
+         let available = area.height - composer_height;
++        let status = widget.status_line_content().filter(|_| !watch_only);
+         let footer = FooterLayout::new(
+             Some(composer_height_limit(area.height)),
+             hint_rows,
+             /*priority_hint_rows*/ hint_rows,
+-        );
+-        let status = widget.status_line_content().filter(|_| !watch_only);
++        )
++        .with_status_line(status, available);
+         let wanted_status = status.map_or(0, |status| {
+             status.height(footer.status_bounds(area.width, available))
+         });
+diff --git a/codex-rs/tui/src/app/tests/view_routing_tests.rs b/codex-rs/tui/src/app/tests/view_routing_tests.rs
+--- a/codex-rs/tui/src/app/tests/view_routing_tests.rs
++++ b/codex-rs/tui/src/app/tests/view_routing_tests.rs
+@@ -1411,6 +1411,59 @@
+ }
+ 
+ #[tokio::test]
++async fn status_line_command_completes_for_its_parked_view() -> Result<()> {
++    let (mut app, mut tui, mut server, mut events) = Box::pin(live_app()).await?;
++    let first = start_primary(&mut app, &mut server).await?;
++    let (second, _) = add_parked_widget(&mut app, &mut tui);
++    app.chat_widget.local_settings.tui.status_line_command =
++        Some(codex_config::types::TuiStatusLineCommand {
++            command: vec!["renderer".into()],
++            refresh_interval_ms: 60_000,
++            timeout_ms: 250,
++            max_lines: 4,
++        });
++    app.chat_widget.refresh_status_line_command_if_due();
++    let request_id = loop {
++        if let Some(AppEvent::RefreshStatusLineCommand { request_id, .. }) =
++            app.route_thread_view_event(&tui, &server, events.try_recv()?)
++        {
++            break request_id;
++        }
++    };
++    assert!(app.chat_widget.is_pending_status_line_command(request_id));
++    let sender = app.chat_widget.event_sender().clone();
++
++    assert!(app.thread_views.switch(second).is_some());
++    sender.send(AppEvent::StatusLineCommandUpdated {
++        request_id,
++        result: Ok(Some(vec!["first view".into()])),
++    });
++    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
++
++    let parked = &app.thread_views.get(first).unwrap().chat_widget;
++    assert!(!parked.is_pending_status_line_command(request_id));
++    assert!(
++        parked
++            .status_line_content()
++            .is_some_and(crate::bottom_pane::StatusLine::is_command)
++    );
++    assert!(
++        !app.chat_widget
++            .status_line_content()
++            .is_some_and(crate::bottom_pane::StatusLine::is_command)
++    );
++    activate_view(&mut app, first).await;
++    assert!(
++        app.chat_widget
++            .status_line_content()
++            .is_some_and(crate::bottom_pane::StatusLine::is_command)
++    );
++
++    server.shutdown().await?;
++    Ok(())
++}
++
++#[tokio::test]
+ async fn parked_editor_keeps_accepted_permission_actions_in_order() -> Result<()> {
+     let (mut app, mut tui, mut server, mut events) = Box::pin(live_app()).await?;
+     let first = start_primary(&mut app, &mut server).await?;
+diff --git a/codex-rs/tui/src/app/view_routing.rs b/codex-rs/tui/src/app/view_routing.rs
+--- a/codex-rs/tui/src/app/view_routing.rs
++++ b/codex-rs/tui/src/app/view_routing.rs
+@@ -286,6 +286,10 @@
+             AppEvent::StatusLineWorkspaceHeadlineUpdated { request_id, result } => {
+                 self.chat_widget
+                     .set_status_line_workspace_headline(request_id, result);
++            }
++            AppEvent::StatusLineCommandUpdated { request_id, result } => {
++                self.chat_widget
++                    .set_status_line_command_output(request_id, result);
+             }
+             AppEvent::BackgroundTerminalsLoaded {
+                 request_id,
+@@ -410,6 +414,7 @@
+             // Refreshes coalesce; navigation and terminal-wide actions expire with focus.
+             AppEvent::RefreshThreadUsage { .. }
+             | AppEvent::RefreshStatusLineWorkspaceHeadline { .. }
++            | AppEvent::RefreshStatusLineCommand { .. }
+             | AppEvent::RestoreBackgroundTerminals(_)
+             | AppEvent::RefreshWindowsSandbox { .. }
+             | AppEvent::ApplyBackendBannerFallback { .. }
 diff --git a/codex-rs/tui/src/app_event.rs b/codex-rs/tui/src/app_event.rs
 --- a/codex-rs/tui/src/app_event.rs
 +++ b/codex-rs/tui/src/app_event.rs
@@ -236,13 +311,13 @@ diff --git a/codex-rs/tui/src/app_event.rs b/codex-rs/tui/src/app_event.rs
  use codex_features::Feature;
  use codex_plugin::PluginCapabilitySummary;
  use codex_protocol::config_types::CollaborationModeMask;
-@@ -980,6 +981,14 @@
-         request_id: u64,
+@@ -1049,6 +1050,14 @@
+         request_id: Uuid,
      },
  
 +    /// Run the user-level command-backed status-line renderer.
 +    RefreshStatusLineCommand {
-+        request_id: u64,
++        request_id: Uuid,
 +        config: TuiStatusLineCommand,
 +        payload: String,
 +        cwd: PathBuf,
@@ -251,87 +326,49 @@ diff --git a/codex-rs/tui/src/app_event.rs b/codex-rs/tui/src/app_event.rs
      /// Commit settled asynchronous usage output after active-output barriers clear.
      CommitPendingUsageOutput,
  
-@@ -1838,6 +1847,11 @@
-         request_id: u64,
+@@ -1968,6 +1977,11 @@
+         request_id: Uuid,
          result: Result<crate::workspace_messages::WorkspaceHeadlineFetchResult, String>,
      },
 +    /// Result of a command-backed status-line render.
 +    StatusLineCommandUpdated {
-+        request_id: u64,
++        request_id: Uuid,
 +        result: Result<Option<Vec<String>>, String>,
 +    },
      /// Apply a user-confirmed status-line item ordering/selection.
      StatusLineSetup {
          items: Vec<StatusLineItem>,
-diff --git a/codex-rs/tui/src/bottom_pane/chat_composer.rs b/codex-rs/tui/src/bottom_pane/chat_composer.rs
---- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
-+++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
-@@ -909,7 +909,10 @@
-             self.effort_ignition = Some(EffortIgnition::new(tier, style));
-             self.effort_animation_style = Some(style);
-             if let Some(previous) = self.status_surface_content(StatusLineFocus::Focused)
--                && !matches!(previous.as_ref(), FooterContent::Extension { .. })
-+                && !matches!(
-+                    previous.as_ref(),
-+                    FooterContent::Extension { .. } | FooterContent::Command(_)
-+                )
-             {
-                 self.effort_status_line_transition = Some(EffortStatusLineTransition::new(
-                     tier,
 diff --git a/codex-rs/tui/src/bottom_pane/chat_composer/composer_layout.rs b/codex-rs/tui/src/bottom_pane/chat_composer/composer_layout.rs
 --- a/codex-rs/tui/src/bottom_pane/chat_composer/composer_layout.rs
 +++ b/codex-rs/tui/src/bottom_pane/chat_composer/composer_layout.rs
-@@ -291,11 +291,17 @@
-         let find_active = options
-             .footer
-             .is_some_and(|footer| footer.cursor_column.is_some());
--        let footer = FooterLayout::new(
-+        let mut footer = FooterLayout::new(
+@@ -39,6 +39,13 @@
+             wanted_hints,
+             reserved_hints: wanted_hints.min(priority_hint_rows),
+         }
++    }
++
++    pub(crate) fn with_status_line(mut self, status: Option<&StatusLine>, available: u16) -> Self {
++        if status.is_some_and(StatusLine::is_command) {
++            self.cap = available;
++        }
++        self
+     }
+ 
+     pub(crate) fn status_bounds(&self, width: u16, available: u16) -> Size {
+@@ -316,7 +323,8 @@
              workspace_height,
              self.footer_hint_height(width, options),
              /*priority_hint_rows*/ if find_active { 2 } else { 1 },
-         );
-+        if matches!(
-+            self.footer.status_line_value,
-+            Some(FooterContent::Command(_))
-+        ) {
-+            footer.cap = available;
-+        }
+-        );
++        )
++        .with_status_line(self.footer.status_line_value.as_ref(), available);
          let wanted_status =
-             self.status_surface_height(width, footer.status_budget(available), options);
+             self.status_surface_height(footer.status_bounds(width, available), options);
          let basic = (footer.reserved_hints + wanted_status.min(1)).min(2);
-diff --git a/codex-rs/tui/src/bottom_pane/chat_composer/status_surface.rs b/codex-rs/tui/src/bottom_pane/chat_composer/status_surface.rs
---- a/codex-rs/tui/src/bottom_pane/chat_composer/status_surface.rs
-+++ b/codex-rs/tui/src/bottom_pane/chat_composer/status_surface.rs
-@@ -12,7 +12,10 @@
-         if self.footer.status_line_value == status_line {
-             return false;
-         }
--        if matches!(status_line, Some(FooterContent::Extension { .. })) {
-+        if matches!(
-+            status_line,
-+            Some(FooterContent::Extension { .. } | FooterContent::Command(_))
-+        ) {
-             self.effort_status_line_transition = None;
-         }
-         self.footer.status_layout = Default::default();
-@@ -74,8 +77,10 @@
-             return None;
-         }
-         let status = self.footer.status_line_value.as_ref();
--        if matches!(status, Some(FooterContent::Extension { .. }))
--            || self.footer.active_agent_label.is_none()
-+        if matches!(
-+            status,
-+            Some(FooterContent::Extension { .. } | FooterContent::Command(_))
-+        ) || self.footer.active_agent_label.is_none()
-             || focus == StatusLineFocus::Unfocused
-         {
-             return status.map(Cow::Borrowed);
 diff --git a/codex-rs/tui/src/bottom_pane/chat_composer/status_surface_tests.rs b/codex-rs/tui/src/bottom_pane/chat_composer/status_surface_tests.rs
 --- a/codex-rs/tui/src/bottom_pane/chat_composer/status_surface_tests.rs
 +++ b/codex-rs/tui/src/bottom_pane/chat_composer/status_surface_tests.rs
-@@ -1215,3 +1215,56 @@
+@@ -1269,3 +1269,56 @@
      }
      insta::assert_snapshot!(snapshots.join("\n---\n"));
  }
@@ -353,9 +390,9 @@ diff --git a/codex-rs/tui/src/bottom_pane/chat_composer/status_surface_tests.rs 
 +                    ))
 +                })
 +                .collect();
-+            composer.set_status_line(Some(FooterContent::Command(
-+                CommandStatusLine::from_fixed_rows(rows).unwrap(),
-+            )));
++            composer.set_status_line(Some(
++                CommandStatusLine::from_fixed_rows(rows).unwrap().into(),
++            ));
 +            composer.set_active_agent_label(Some("agent".into()));
 +            composer.set_active_reasoning_effort(
 +                Some(&codex_protocol::openai_models::ReasoningEffort::High),
@@ -392,14 +429,13 @@ diff --git a/codex-rs/tui/src/bottom_pane/command_status_line.rs b/codex-rs/tui/
 new file mode 100644
 --- /dev/null
 +++ b/codex-rs/tui/src/bottom_pane/command_status_line.rs
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,63 @@
 +//! Command rows stay distinct while wrapping within the native footer viewport.
 +
 +use ratatui::text::Line;
 +use ratatui::text::Span;
 +use unicode_segmentation::UnicodeSegmentation;
 +
-+use crate::style::secondary_text_style;
 +use crate::width::display_width;
 +
 +#[derive(Clone, Debug, Eq, PartialEq)]
@@ -414,21 +450,6 @@ new file mode 100644
 +            .filter(|row| row.spans.iter().any(|span| !span.content.is_empty()))
 +            .collect::<Vec<_>>();
 +        (!rows.is_empty()).then_some(Self { rows })
-+    }
-+
-+    pub(crate) fn to_line(&self) -> Line<'static> {
-+        let mut spans = Vec::new();
-+        for row in &self.rows {
-+            if !spans.is_empty() {
-+                spans.push(Span::styled(" · ", secondary_text_style()));
-+            }
-+            spans.extend(
-+                row.spans.iter().map(|span| {
-+                    Span::styled(span.content.to_string(), row.style.patch(span.style))
-+                }),
-+            );
-+        }
-+        Line::from(spans)
 +    }
 +
 +    pub(crate) fn layout(&self, width: usize) -> Vec<Line<'static>> {
@@ -476,7 +497,7 @@ diff --git a/codex-rs/tui/src/bottom_pane/command_status_line_tests.rs b/codex-r
 new file mode 100644
 --- /dev/null
 +++ b/codex-rs/tui/src/bottom_pane/command_status_line_tests.rs
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,45 @@
 +use super::*;
 +use ratatui::style::Color;
 +use ratatui::style::Modifier;
@@ -493,7 +514,6 @@ new file mode 100644
 +    };
 +    assert_eq!(text(80), vec!["first", "second"]);
 +    assert_eq!(text(3), vec!["fir", "st", "sec", "ond"]);
-+    assert_eq!(line.to_line().to_string(), "first · second");
 +}
 +
 +#[test]
@@ -523,71 +543,10 @@ new file mode 100644
 +    let line = CommandStatusLine::from_fixed_rows(vec!["ready".into()]).unwrap();
 +    assert!(line.layout(0).is_empty());
 +}
-diff --git a/codex-rs/tui/src/bottom_pane/footer.rs b/codex-rs/tui/src/bottom_pane/footer.rs
---- a/codex-rs/tui/src/bottom_pane/footer.rs
-+++ b/codex-rs/tui/src/bottom_pane/footer.rs
-@@ -806,7 +806,9 @@
-         .filter(|_| props.status_line_enabled);
-     let mut line = match status {
-         Some(FooterContent::HyperlinkLine(line)) => line.as_ref().clone(),
--        Some(content @ FooterContent::Extension { .. }) => return Some(content.clone()),
-+        Some(content @ (FooterContent::Extension { .. } | FooterContent::Command(_))) => {
-+            return Some(content.clone());
-+        }
-         None => HyperlinkLine::default(),
-     };
-     let suffix = passive_footer_suffix(props, status.is_some());
-diff --git a/codex-rs/tui/src/bottom_pane/footer/footer_content.rs b/codex-rs/tui/src/bottom_pane/footer/footer_content.rs
---- a/codex-rs/tui/src/bottom_pane/footer/footer_content.rs
-+++ b/codex-rs/tui/src/bottom_pane/footer/footer_content.rs
-@@ -22,6 +22,7 @@
- /// Owned status content displayed below the composer.
- #[derive(Clone, Debug, PartialEq)]
- pub(crate) enum FooterContent {
-+    Command(super::super::command_status_line::CommandStatusLine),
-     HyperlinkLine(Box<HyperlinkLine>),
-     Extension { content: Arc<PreparedUiTree> },
- }
-@@ -39,6 +40,7 @@
-     pub(crate) fn width(&self) -> u16 {
-         let width = match self {
-             Self::HyperlinkLine(line) => line.width(),
-+            Self::Command(line) => crate::line_truncation::line_width(&line.to_line()),
-             Self::Extension { content } => return content.measure_natural().width,
-         };
-         u16::try_from(width).unwrap_or(u16::MAX)
-@@ -56,6 +58,19 @@
-         focus: StatusLineFocus,
-     ) {
-         match self {
-+            Self::Command(line) => {
-+                let rows = line.layout(usize::from(area.width));
-+                let height = usize::from(area.height);
-+                for (offset, row) in rows.iter().take(height).enumerate() {
-+                    render_status_row(
-+                        &row.clone().into(),
-+                        Rect::new(area.x, area.y + offset as u16, area.width, 1),
-+                        buf,
-+                        focus,
-+                        offset + 1 == height && rows.len() > height,
-+                    );
-+                }
-+            }
-             Self::Extension { content } => {
-                 let plain_style =
-                     (focus == StatusLineFocus::Unfocused).then(|| Style::reset().dim());
-@@ -77,6 +92,7 @@
-     pub(crate) fn into_hyperlink_line(self) -> HyperlinkLine {
-         match self {
-             Self::HyperlinkLine(line) => *line,
-+            Self::Command(line) => line.to_line().into(),
-             Self::Extension { content } => {
-                 with_syntax_theme(|theme| content.render_line(u16::MAX, theme))
-             }
 diff --git a/codex-rs/tui/src/bottom_pane/mod.rs b/codex-rs/tui/src/bottom_pane/mod.rs
 --- a/codex-rs/tui/src/bottom_pane/mod.rs
 +++ b/codex-rs/tui/src/bottom_pane/mod.rs
-@@ -89,6 +89,7 @@
+@@ -92,6 +92,7 @@
  mod multi_select_picker;
  pub(crate) use multi_select_picker::MultiSelectItem;
  pub(crate) use multi_select_picker::MultiSelectPicker;
@@ -598,30 +557,112 @@ diff --git a/codex-rs/tui/src/bottom_pane/mod.rs b/codex-rs/tui/src/bottom_pane/
 diff --git a/codex-rs/tui/src/bottom_pane/status_line.rs b/codex-rs/tui/src/bottom_pane/status_line.rs
 --- a/codex-rs/tui/src/bottom_pane/status_line.rs
 +++ b/codex-rs/tui/src/bottom_pane/status_line.rs
-@@ -44,6 +44,11 @@
-             return 0;
-         }
-         match content {
-+            Some(FooterContent::Command(line)) => {
-+                u16::try_from(line.layout(usize::from(bounds.width)).len())
-+                    .unwrap_or(u16::MAX)
-+                    .min(bounds.height)
+@@ -1,5 +1,6 @@
+ //! Measure and paint native and extension status lines within the caller's content rectangle.
+ 
++use crate::bottom_pane::command_status_line::CommandStatusLine;
+ use crate::line_truncation::truncate_line_with_ellipsis;
+ use crate::render::highlight::with_syntax_theme;
+ use crate::render::line_utils::line_to_static;
+@@ -35,6 +36,7 @@
+ enum StatusContent {
+     Native(CachedLayout<Box<HyperlinkLine>, Option<Vec<HyperlinkLine>>>),
+     Extension(CachedLayout<Arc<PreparedUiTree>, u16>),
++    Command(CachedLayout<CommandStatusLine, Vec<HyperlinkLine>>),
+ }
+ 
+ #[derive(Debug)]
+@@ -90,6 +92,12 @@
+     }
+ }
+ 
++impl From<CommandStatusLine> for StatusLine {
++    fn from(command: CommandStatusLine) -> Self {
++        Self(StatusContent::Command(CachedLayout::new(command)))
++    }
++}
++
+ impl From<HyperlinkLine> for StatusLine {
+     fn from(line: HyperlinkLine) -> Self {
+         Self(StatusContent::Native(CachedLayout::new(Box::new(line))))
+@@ -112,8 +120,12 @@
+     pub(crate) fn as_native(&self) -> Option<&HyperlinkLine> {
+         match &self.0 {
+             StatusContent::Native(native) => Some(&native.content),
+-            StatusContent::Extension(_) => None,
+-        }
++            StatusContent::Extension(_) | StatusContent::Command(_) => None,
++        }
++    }
++
++    pub(crate) fn is_command(&self) -> bool {
++        matches!(self.0, StatusContent::Command(_))
+     }
+ 
+     /// Measure within the space available for content after the caller applies padding.
+@@ -126,6 +138,10 @@
+                 || u16::from(native.content.width() > 0),
+                 |rows| rows.len().max(1).min(usize::from(bounds.height)) as u16,
+             ),
++            StatusContent::Command(command) => command_rows(command, bounds.width)
++                .len()
++                .min(usize::from(bounds.height))
++                as u16,
+             StatusContent::Extension(extension) => {
+                 *extension.get(bounds, |tree| tree.measure(bounds).height)
+             }
+@@ -154,6 +170,19 @@
+                     );
+                 }
+             }
++            StatusContent::Command(command) => {
++                let rows = command_rows(command, area.width);
++                let clipped = rows.len() > usize::from(area.height);
++                for (row, line) in area.rows().zip(rows.iter()) {
++                    render_status_row(
++                        line,
++                        row,
++                        buf,
++                        focus,
++                        clipped && row.bottom() == area.bottom(),
++                    );
++                }
 +            }
-             Some(FooterContent::Extension { content }) => {
-                 if let Some((previous, height)) = self.measured_extension.get()
-                     && previous == bounds
+             StatusContent::Extension(extension) => {
+                 let plain_style =
+                     (focus == StatusLineFocus::Unfocused).then(|| Style::reset().dim());
+@@ -161,6 +190,19 @@
+             }
+         }
+     }
++}
++
++fn command_rows(
++    command: &CachedLayout<CommandStatusLine, Vec<HyperlinkLine>>,
++    width: u16,
++) -> Ref<'_, Vec<HyperlinkLine>> {
++    command.get(Size { width, height: 0 }, |command| {
++        command
++            .layout(usize::from(width))
++            .into_iter()
++            .map(Into::into)
++            .collect()
++    })
+ }
+ 
+ fn wrapped_rows(
 diff --git a/codex-rs/tui/src/chatwidget.rs b/codex-rs/tui/src/chatwidget.rs
 --- a/codex-rs/tui/src/chatwidget.rs
 +++ b/codex-rs/tui/src/chatwidget.rs
-@@ -398,6 +398,7 @@
+@@ -402,6 +402,7 @@
  use self::status_state::StatusState;
  use self::status_state::TerminalTitleStatusKind;
  mod status_controls;
 +pub(crate) mod status_line_command;
  mod status_surface_commands;
  mod status_surfaces;
- use self::status_surface_commands::StatusSurfaceOverrides;
-@@ -793,6 +794,8 @@
+ mod status_view;
+@@ -853,6 +854,8 @@
      status_line_workspace_headline_last_requested_at: Option<Instant>,
      // Set after the backend reports the workspace-message feature gate is disabled.
      status_line_workspace_messages_disabled: bool,
@@ -630,7 +671,7 @@ diff --git a/codex-rs/tui/src/chatwidget.rs b/codex-rs/tui/src/chatwidget.rs
      // Cached backend-estimated cost and bounded refresh state for the current thread.
      thread_usage: thread_usage::ThreadUsageState,
      // Current thread-goal status shown in the status line when plan mode is inactive.
-@@ -1234,6 +1237,7 @@
+@@ -1271,6 +1274,7 @@
              self.refresh_terminal_title();
          }
          self.refresh_status_line_if_workspace_headline_due();
@@ -641,8 +682,8 @@ diff --git a/codex-rs/tui/src/chatwidget.rs b/codex-rs/tui/src/chatwidget.rs
 diff --git a/codex-rs/tui/src/chatwidget/constructor.rs b/codex-rs/tui/src/chatwidget/constructor.rs
 --- a/codex-rs/tui/src/chatwidget/constructor.rs
 +++ b/codex-rs/tui/src/chatwidget/constructor.rs
-@@ -297,6 +297,7 @@
-             next_status_line_workspace_headline_request_id: 0,
+@@ -383,6 +383,7 @@
+             status_line_workspace_headline_pending_request_id: None,
              status_line_workspace_headline_last_requested_at: None,
              status_line_workspace_messages_disabled: false,
 +            status_line_command: status_line_command::StatusLineCommandState::default(),
@@ -653,7 +694,7 @@ diff --git a/codex-rs/tui/src/chatwidget/status_line_command.rs b/codex-rs/tui/s
 new file mode 100644
 --- /dev/null
 +++ b/codex-rs/tui/src/chatwidget/status_line_command.rs
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,378 @@
 +//! Command-backed custom status-line execution and payload generation.
 +
 +use super::*;
@@ -662,6 +703,7 @@ new file mode 100644
 +use std::process::Stdio;
 +use tokio::io::AsyncReadExt;
 +use tokio::io::AsyncWriteExt;
++use uuid::Uuid;
 +
 +const MAX_CAPTURE_BYTES: usize = 32 * 1024;
 +const MAX_RENDERED_LINES: usize = 8;
@@ -671,8 +713,7 @@ new file mode 100644
 +#[derive(Debug, Default)]
 +pub(super) struct StatusLineCommandState {
 +    pub(super) output: Option<Vec<String>>,
-+    pub(super) pending_request_id: Option<u64>,
-+    pub(super) next_request_id: u64,
++    pending_request_id: Option<Uuid>,
 +    pub(super) last_requested_at: Option<Instant>,
 +}
 +
@@ -742,8 +783,12 @@ new file mode 100644
 +
 +impl ChatWidget {
 +    pub(super) fn configured_status_line_command(&self) -> Option<TuiStatusLineCommand> {
-+        self.config
-+            .tui_status_line_command
++        if self.custom_statusline_enabled() && self.configured_statusline_provider().is_some() {
++            return None;
++        }
++        self.local_settings
++            .tui
++            .status_line_command
 +            .as_ref()
 +            .filter(|config| !config.command.is_empty())
 +            .cloned()
@@ -752,12 +797,7 @@ new file mode 100644
 +    fn status_line_command_payload(&mut self) -> String {
 +        let usage = self.status_line_total_usage();
 +        let context_remaining = self.status_line_context_remaining_percent();
-+        let cwd = self
-+            .current_cwd
-+            .as_deref()
-+            .unwrap_or(self.config.cwd.as_path())
-+            .display()
-+            .to_string();
++        let cwd = self.status_line_workspace_cwd().display().to_string();
 +        let rate_limits = self
 +            .rate_limit_snapshots_by_limit_id
 +            .iter()
@@ -823,7 +863,9 @@ new file mode 100644
 +    }
 +
 +    fn request_status_line_command_if_due(&mut self, now: Instant) {
-+        if self.status_line_command.pending_request_id.is_some() {
++        if !self.app_event_tx.view_focused()
++            || self.status_line_command.pending_request_id.is_some()
++        {
 +            return;
 +        }
 +        let Some(config) = self.configured_status_line_command() else {
@@ -846,14 +888,18 @@ new file mode 100644
 +        }
 +
 +        let payload = self.status_line_command_payload();
-+        let request_id = self.status_line_command.next_request_id;
-+        self.status_line_command.next_request_id = request_id.wrapping_add(/*rhs*/ 1);
++        let request_id = Uuid::new_v4();
 +        self.status_line_command.pending_request_id = Some(request_id);
 +        self.status_line_command.last_requested_at = Some(now);
-+        let cwd = self
-+            .current_cwd
-+            .clone()
-+            .unwrap_or_else(|| self.config.cwd.to_path_buf());
++        let cwd = if self
++            .remote_connection
++            .as_ref()
++            .is_none_or(|connection| connection.is_local_daemon)
++        {
++            self.session_cwd().to_path_buf()
++        } else {
++            self.config.cwd.to_path_buf()
++        };
 +        self.app_event_tx.send(AppEvent::RefreshStatusLineCommand {
 +            request_id,
 +            config,
@@ -866,12 +912,16 @@ new file mode 100644
 +        self.request_status_line_command_if_due(Instant::now());
 +    }
 +
++    pub(crate) fn is_pending_status_line_command(&self, request_id: Uuid) -> bool {
++        self.status_line_command.pending_request_id == Some(request_id)
++    }
++
 +    pub(crate) fn set_status_line_command_output(
 +        &mut self,
-+        request_id: u64,
++        request_id: Uuid,
 +        result: Result<Option<Vec<String>>, String>,
 +    ) -> bool {
-+        if self.status_line_command.pending_request_id != Some(request_id) {
++        if !self.is_pending_status_line_command(request_id) {
 +            return false;
 +        }
 +        self.status_line_command.pending_request_id = None;
@@ -1090,7 +1140,7 @@ new file mode 100644
 +        crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
 +    let mut config = command(&["sh", "-c", "cat"]);
 +    config.refresh_interval_ms = 60_000;
-+    chat.config.tui_status_line_command = Some(config);
++    chat.local_settings.tui.status_line_command = Some(config);
 +    let (requester, mut frames) = crate::tui::FrameRequester::test_channel();
 +    chat.frame_requester = requester;
 +    let now = Instant::now();
@@ -1156,7 +1206,7 @@ new file mode 100644
 +        crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
 +    let mut config = command(&["sh", "-c", "cat"]);
 +    config.refresh_interval_ms = 60_000;
-+    chat.config.tui_status_line_command = Some(config);
++    chat.local_settings.tui.status_line_command = Some(config);
 +    let now = Instant::now();
 +    chat.request_status_line_command_if_due(now);
 +    let request_id = chat
@@ -1176,27 +1226,28 @@ new file mode 100644
 diff --git a/codex-rs/tui/src/chatwidget/status_surfaces.rs b/codex-rs/tui/src/chatwidget/status_surfaces.rs
 --- a/codex-rs/tui/src/chatwidget/status_surfaces.rs
 +++ b/codex-rs/tui/src/chatwidget/status_surfaces.rs
-@@ -4,6 +4,7 @@
- //! behavior easier to review without paging through the rest of `chatwidget.rs`.
+@@ -5,6 +5,7 @@
  
  use super::*;
+ use crate::app_server_session::user_message_submission::same_cloud_speed;
 +use crate::bottom_pane::command_status_line::CommandStatusLine;
  use crate::bottom_pane::status_line_from_segments;
  use crate::branch_summary;
- use crate::chatwidget::limit_label_for_window;
-@@ -15,6 +16,7 @@
+ use crate::branch_summary::PullRequestLookup;
+@@ -17,6 +18,7 @@
  use crate::status::format_tokens_compact;
- use crate::status::thread_cost_micros;
  use crate::terminal_program_status::ProgramStatus;
+ use crate::thread_label::ThreadLabelStyle;
 +use codex_ansi_escape::ansi_escape_line;
- use codex_app_server_protocol::AskForApproval;
  use codex_config::ConfigLayerSource;
  use codex_config::os_host_name;
-@@ -202,10 +204,22 @@
-     }
- 
-     fn refresh_status_line_from_selections(&mut self, selections: &StatusSurfaceSelections) {
+ use codex_protocol::config_types::ServiceTier;
+@@ -212,10 +214,21 @@
+         if self.refresh_provider_footer() {
+             return;
+         }
 -        let enabled = !selections.status_line_items.is_empty();
++        self.refresh_status_line_command_if_due();
 +        let command_status_line = self.status_line_command.output.as_ref().and_then(|lines| {
 +            CommandStatusLine::from_fixed_rows(
 +                lines.iter().map(|line| ansi_escape_line(line)).collect(),
@@ -1210,28 +1261,85 @@ diff --git a/codex-rs/tui/src/chatwidget/status_surfaces.rs b/codex-rs/tui/src/c
 +        }
 +
 +        if let Some(command_status_line) = command_status_line {
-+            self.set_status_line(Some(
-+                crate::bottom_pane::footer_content::FooterContent::Command(command_status_line),
-+            ));
++            self.set_status_line(Some(command_status_line.into()));
              return;
          }
  
-@@ -298,6 +312,7 @@
-     pub(crate) fn refresh_status_surfaces(&mut self) {
-         self.bottom_pane
-             .set_luna_reserve_active(self.current_model() == LUNA_RESERVE_MODEL);
-+        self.refresh_status_line_command_if_due();
-         let selections = self.status_surface_selections();
-         self.warn_invalid_status_line_items_once(&selections.invalid_status_line_items);
-         self.warn_invalid_terminal_title_items_once(&selections.invalid_terminal_title_items);
 diff --git a/codex-rs/tui/src/local_settings.rs b/codex-rs/tui/src/local_settings.rs
 --- a/codex-rs/tui/src/local_settings.rs
 +++ b/codex-rs/tui/src/local_settings.rs
-@@ -85,6 +85,7 @@
-                 right_click_paste: config.tui_right_click_paste,
-                 alternate_screen: config.tui_alternate_screen,
-                 status_line: config.tui_status_line.clone(),
-+                status_line_command: config.tui_status_line_command.clone(),
-                 status_line_use_colors: config.tui_status_line_use_colors,
-                 terminal_title: config.tui_terminal_title.clone(),
-                 theme: config.tui_theme.clone(),
+@@ -11,6 +11,7 @@
+ use crate::legacy_core::config::TerminalResizeReflowConfig;
+ use crate::legacy_core::config::TerminalResizeReflowMaxRows;
+ use crate::transcript_mode::TranscriptMode;
++use codex_config::ConfigLayerSource;
+ use codex_config::ConfigLayerStack;
+ use codex_config::types::CopyOnSelect;
+ use codex_config::types::History;
+@@ -54,6 +55,20 @@
+             Some(tui) => tui.clone(),
+             None => toml::Value::Table(Default::default()).try_into()?,
+         };
++        // The executable is selected by the client, independently of repository settings.
++        let mut command = None;
++        for layer in bootstrap.config_layer_stack.layers_low_to_high() {
++            if !matches!(layer.name, ConfigLayerSource::Project { .. })
++                && let Some(value) = layer
++                    .config
++                    .get("tui")
++                    .and_then(|tui| tui.get("status_line_command"))
++            {
++                let merged = command.get_or_insert_with(|| toml::Value::Table(Default::default()));
++                codex_config::merge_toml_values(merged, value);
++            }
++        }
++        tui.status_line_command = command.map(|value| value.try_into()).transpose()?;
+         tui.disable_paste_burst = Some(
+             tui.disable_paste_burst
+                 .or(config.disable_paste_burst)
+diff --git a/codex-rs/tui/src/local_settings_tests.rs b/codex-rs/tui/src/local_settings_tests.rs
+--- a/codex-rs/tui/src/local_settings_tests.rs
++++ b/codex-rs/tui/src/local_settings_tests.rs
+@@ -602,3 +602,42 @@
+     }
+     Ok(())
+ }
++
++#[tokio::test]
++async fn status_line_command_ignores_trusted_project_config() -> anyhow::Result<()> {
++    for user_command in [None, Some("user-renderer")] {
++        let home = tempfile::tempdir()?;
++        let project = tempfile::tempdir()?;
++        if let Some(command) = user_command {
++            std::fs::write(
++                home.path().join("config.toml"),
++                format!("[tui.status_line_command]\ncommand = ['{command}']\n"),
++            )?;
++        }
++        std::fs::create_dir(project.path().join(".codex"))?;
++        std::fs::write(
++            project.path().join(".codex/config.toml"),
++            "[tui.status_line_command]\ncommand = ['project-renderer']\nrefresh_interval_ms = 1\n",
++        )?;
++        crate::legacy_core::config::set_project_trust_level(
++            home.path(),
++            project.path(),
++            codex_protocol::config_types::TrustLevel::Trusted,
++        )?;
++        let config = ConfigBuilder::default()
++            .codex_home(home.path().to_path_buf())
++            .fallback_cwd(Some(project.path().to_path_buf()))
++            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
++            .build()
++            .await?;
++        let settings = LocalSettings::from_layers(&config.codex_home, &config.config_layer_stack)?;
++        assert_eq!(
++            settings
++                .tui
++                .status_line_command
++                .map(|command| (command.command, command.refresh_interval_ms)),
++            user_command.map(|command| (vec![command.to_string()], 1_000)),
++        );
++    }
++    Ok(())
++}

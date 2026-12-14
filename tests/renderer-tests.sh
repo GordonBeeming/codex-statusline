@@ -27,6 +27,15 @@ grep -Fq '31% ctx' <<<"$plain"
 ! grep -Fq '325.5k / 1.1m' <<<"$plain"
 grep -Fq '89.0k in / 14.0k out' <<<"$plain"
 
+# Exercise the system Bash shipped with macOS while quota data is still loading.
+startup=$(jq '.rate_limits = [] | .cost = {}' "$fixture" | /bin/bash "$renderer")
+grep -Fq 'GPT-5.6 Sol' <<<"$startup"
+grep -Fq '89.0k in / 14.0k out' <<<"$startup"
+if grep -Fq '% 5h' <<<"$startup"; then
+  printf 'renderer displayed quota without rate-limit data\n' >&2
+  exit 1
+fi
+
 empty=$(printf '{}' | "$renderer")
 [[ -z "$empty" ]]
 
