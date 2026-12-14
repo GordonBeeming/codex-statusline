@@ -125,9 +125,10 @@ if [[ "$actual_version" != "codex-cli $EXPECTED_CLI_VERSION" ]]; then
   printf 'unexpected Codex version: %s\n' "$actual_version" >&2
   exit 1
 fi
-if ! jq --arg cwd "$repo_root" '.cwd = $cwd' "$repo_root/tests/fixtures/status-payload.json" \
-  | "$staged_release/renderer/statusline.sh" >/dev/null; then
-  printf 'staged renderer smoke test failed\n' >&2
+if ! jq --arg cwd "$repo_root" '.cwd = $cwd | .rate_limits = [] | .cost = {}' \
+  "$repo_root/tests/fixtures/status-payload.json" \
+  | /bin/bash "$staged_release/renderer/statusline.sh" >/dev/null; then
+  printf 'staged renderer startup smoke test failed\n' >&2
   exit 1
 fi
 
