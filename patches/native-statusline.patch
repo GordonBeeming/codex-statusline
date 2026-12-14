@@ -218,10 +218,53 @@ diff --git a/codex-rs/tui/src/app/side_pane.rs b/codex-rs/tui/src/app/side_pane.
 diff --git a/codex-rs/tui/src/app/tests/view_routing_tests.rs b/codex-rs/tui/src/app/tests/view_routing_tests.rs
 --- a/codex-rs/tui/src/app/tests/view_routing_tests.rs
 +++ b/codex-rs/tui/src/app/tests/view_routing_tests.rs
-@@ -1411,6 +1411,59 @@
+@@ -1411,6 +1411,102 @@
  }
  
  #[tokio::test]
++async fn status_line_command_queued_before_parking_refreshes_on_return() -> Result<()> {
++    let (mut app, mut tui, mut server, mut events) = Box::pin(live_app()).await?;
++    let first = start_primary(&mut app, &mut server).await?;
++    let (second, _) = add_parked_widget(&mut app, &mut tui);
++    app.chat_widget.local_settings.tui.status_line_command =
++        Some(codex_config::types::TuiStatusLineCommand {
++            command: vec!["renderer".into()],
++            refresh_interval_ms: 60_000,
++            timeout_ms: 250,
++            max_lines: 4,
++        });
++    app.chat_widget.refresh_status_line_command_if_due();
++    let (queued, canceled) = loop {
++        let event = events.try_recv()?;
++        if let AppEvent::ThreadViewEvent { event: inner, .. } = &event
++            && let AppEvent::RefreshStatusLineCommand { request_id, .. } = **inner
++        {
++            break (event, request_id);
++        }
++    };
++
++    assert!(app.thread_views.switch(second).is_some());
++    assert!(app.route_thread_view_event(&tui, &server, queued).is_none());
++    let parked = &app.thread_views.get(first).unwrap().chat_widget;
++    assert!(!parked.is_pending_status_line_command(canceled));
++
++    activate_view(&mut app, first).await;
++    app.chat_widget.refresh_status_line_command_if_due();
++    let next = loop {
++        if let Some(AppEvent::RefreshStatusLineCommand { request_id, .. }) =
++            app.route_thread_view_event(&tui, &server, events.try_recv()?)
++        {
++            break request_id;
++        }
++    };
++    assert_ne!(canceled, next);
++    assert!(app.chat_widget.is_pending_status_line_command(next));
++
++    server.shutdown().await?;
++    Ok(())
++}
++
++#[tokio::test]
 +async fn status_line_command_completes_for_its_parked_view() -> Result<()> {
 +    let (mut app, mut tui, mut server, mut events) = Box::pin(live_app()).await?;
 +    let first = start_primary(&mut app, &mut server).await?;
@@ -281,10 +324,15 @@ diff --git a/codex-rs/tui/src/app/tests/view_routing_tests.rs b/codex-rs/tui/src
 diff --git a/codex-rs/tui/src/app/view_routing.rs b/codex-rs/tui/src/app/view_routing.rs
 --- a/codex-rs/tui/src/app/view_routing.rs
 +++ b/codex-rs/tui/src/app/view_routing.rs
-@@ -286,6 +286,10 @@
+@@ -286,6 +286,15 @@
              AppEvent::StatusLineWorkspaceHeadlineUpdated { request_id, result } => {
                  self.chat_widget
                      .set_status_line_workspace_headline(request_id, result);
++            }
++            AppEvent::RefreshStatusLineCommand { request_id, .. } => {
++                self.chat_widget
++                    .cancel_pending_status_line_command(request_id);
++                return;
 +            }
 +            AppEvent::StatusLineCommandUpdated { request_id, result } => {
 +                self.chat_widget
@@ -292,14 +340,6 @@ diff --git a/codex-rs/tui/src/app/view_routing.rs b/codex-rs/tui/src/app/view_ro
              }
              AppEvent::BackgroundTerminalsLoaded {
                  request_id,
-@@ -410,6 +414,7 @@
-             // Refreshes coalesce; navigation and terminal-wide actions expire with focus.
-             AppEvent::RefreshThreadUsage { .. }
-             | AppEvent::RefreshStatusLineWorkspaceHeadline { .. }
-+            | AppEvent::RefreshStatusLineCommand { .. }
-             | AppEvent::RestoreBackgroundTerminals(_)
-             | AppEvent::RefreshWindowsSandbox { .. }
-             | AppEvent::ApplyBackendBannerFallback { .. }
 diff --git a/codex-rs/tui/src/app_event.rs b/codex-rs/tui/src/app_event.rs
 --- a/codex-rs/tui/src/app_event.rs
 +++ b/codex-rs/tui/src/app_event.rs
@@ -694,7 +734,7 @@ diff --git a/codex-rs/tui/src/chatwidget/status_line_command.rs b/codex-rs/tui/s
 new file mode 100644
 --- /dev/null
 +++ b/codex-rs/tui/src/chatwidget/status_line_command.rs
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,386 @@
 +//! Command-backed custom status-line execution and payload generation.
 +
 +use super::*;
@@ -914,6 +954,14 @@ new file mode 100644
 +
 +    pub(crate) fn is_pending_status_line_command(&self, request_id: Uuid) -> bool {
 +        self.status_line_command.pending_request_id == Some(request_id)
++    }
++
++    pub(crate) fn cancel_pending_status_line_command(&mut self, request_id: Uuid) {
++        if self.is_pending_status_line_command(request_id) {
++            // The next visible refresh must take a new snapshot of this view.
++            self.status_line_command.pending_request_id = None;
++            self.status_line_command.last_requested_at = None;
++        }
 +    }
 +
 +    pub(crate) fn set_status_line_command_output(
